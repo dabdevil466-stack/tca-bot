@@ -20,9 +20,9 @@ import discord
 from discord import app_commands
 
 # ============================== CONFIG ==============================
-GUILD_ID = 0                       # your server ID
-COMMITMENT_CHANNEL_ID = 0          # channel where commit/transfer embeds are posted
-FREE_AGENT_ROLE_ID = 0             # role removed when someone commits (0 = none)
+GUILD_ID = 1452421728163594263                       # your server ID
+COMMITMENT_CHANNEL_ID = 1452426774649503805          # channel where commit/transfer embeds are posted
+FREE_AGENT_ROLE_ID = 1452799920120660138             # role removed when someone commits (0 = none)
 REQUIRE_FREE_AGENT_TO_COMMIT = True
 
 EMBED_AUTHOR = "TCA S1 | 5s"
@@ -31,8 +31,18 @@ TRANSFERS_PER_PLAYER = None        # None = infinite, or a number like 1
 
 # One entry per team:  role_id: "logo image URL"  (use None to fall back to the role icon)
 TEAMS = {
-    # 123456789012345678: "https://example.com/washington-timber.png",
-    # 123456789012345679: "https://example.com/scottsdale-pheonixes.png",
+    1452426552913432730: "https://cdn.discordapp.com/emojis/1473525867467767808.png?size=256",  # tennessee colts
+    1452426520671817760: "https://cdn.discordapp.com/emojis/1473526084757753957.png?size=256",  # glendale ghosts
+    1452426548878512253: "https://cdn.discordapp.com/emojis/1453120783319830732.png?size=256",  # scottsdale pheonixes
+    1452426503856853002: "https://cdn.discordapp.com/emojis/1453120670270619688.png?size=256",  # anchorage polar bears
+    1452426547851034801: "https://cdn.discordapp.com/emojis/1473526268728184907.png?size=256",  # santa barbara cougars
+    1452426516683030650: "https://cdn.discordapp.com/emojis/1473526545435070558.png?size=256",  # durango bandits
+    1452426535431573564: "https://cdn.discordapp.com/emojis/1473526568906133544.png?size=256",  # oklahoma hunters
+    1452426542322810880: "https://cdn.discordapp.com/emojis/1473527169153110199.png?size=256",  # rushmore rhinos
+    1452426557586014250: "https://cdn.discordapp.com/emojis/1473527194214076488.png?size=256",  # winchester widows
+    1452426530658582548: "https://cdn.discordapp.com/emojis/1473527231409160316.png?size=256",  # mobile flock
+    1581443189003526297: "https://cdn.discordapp.com/emojis/1581443615501062297.png?size=256",  # florida jaguars
+    1452426528985186356: "https://cdn.discordapp.com/emojis/1544456161506496552.png?size=256",  # tampa bay sunshines
 }
 # ====================================================================
 
