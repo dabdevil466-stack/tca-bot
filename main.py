@@ -44,12 +44,12 @@ DEFAULT_SETTINGS = {
     "free_agent_role": 1452799920120660138,      # (setup)
     "head_coach_role": 0,                        # (setup)
     "asst_coach_role": 0,                        # (setup)
+    "roster_cap": 999,                           # (setup) max players per team
     "staff_role": 0,                             # (setup) can use /appoint and /add_team
 }
 REQUIRE_FREE_AGENT_TO_COMMIT = True
 
 EMBED_AUTHOR = "TCA S1 | 5s"
-ROSTER_MAX = 999
 ROSTER_MIN = 5                     # /rostercheck flags teams below this
 
 # Transfer roles. Each one the player holds = 1 transfer. /transfer consumes one
@@ -187,7 +187,7 @@ def check_commit(member_role_ids, target_id, roster_count):
     fa = get_setting("free_agent_role")
     if REQUIRE_FREE_AGENT_TO_COMMIT and fa and fa not in member_role_ids:
         return "Only free agents can use `/commit`."
-    if roster_count >= ROSTER_MAX:
+    if roster_count >= roster_max():
         return "That team's roster is full."
     return None
 
@@ -204,9 +204,16 @@ def check_transfer(member_role_ids, target_id, roster_count):
     held = transfer_roles_held(member_role_ids)
     if not held:
         return "You have no transfers left.", None, None
-    if roster_count >= ROSTER_MAX:
+    if roster_count >= roster_max():
         return "That team's roster is full.", None, None
     return None, current[0], held[0]
+
+
+def roster_max():
+    try:
+        return max(1, int(get_setting("roster_cap")))
+    except (TypeError, ValueError):
+        return 999
 
 
 def coach_rank(member_role_ids):
@@ -233,7 +240,7 @@ def team_logo(role):
 def build_embed(guild, role, user, lines):
     embed = discord.Embed(
         title=role.name,
-        description="\n".join(f"> {l}" if l else ">" for l in lines),
+        description="\n".join(lines),
         colour=role.colour if role.colour.value else discord.Colour(0x2B2D31),
         timestamp=discord.utils.utcnow(),
     )
@@ -242,6 +249,39 @@ def build_embed(guild, role, user, lines):
     logo = team_logo(role)
     if logo:
         embed.set_thumbnail(url=logo)
+    return embed
+
+
+def move_embed(guild, kind, team, member, from_role=None, left=None):
+    """Card for /commit and /transfer announcements."""
+    count, cap = len(team.members), roster_max()
+    emoji = TEAM_EMOJIS.get(team.id)
+    if kind == "commit":
+        head = "✍️  NEW SIGNING"
+        text = f"{member.mention} has signed with {team.mention}"
+    else:
+        head = "🔁  TRANSFER"
+        text = f"{member.mention} has joined {team.mention}"
+    embed = discord.Embed(
+        title=f"{emoji + ' ' if emoji else ''}{team.name}",
+        description=f"**{head}**\n{text}",
+        colour=team.colour if team.colour.value else discord.Colour(0x2B2D31),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=EMBED_AUTHOR, icon_url=guild.icon.url if guild.icon else None)
+    logo = team_logo(team)
+    if logo:
+        embed.set_thumbnail(url=logo)
+    embed.add_field(name="Player", value=f"{member.mention}\n`{member.name}`", inline=True)
+    if from_role:
+        embed.add_field(name="Moved from", value=from_role.mention, inline=True)
+    else:
+        embed.add_field(name="Status", value="Free agent signing", inline=True)
+    open_slots = max(0, cap - count)
+    embed.add_field(name="Roster", value=f"**{count}/{cap}**\n{open_slots} spot{'s' if open_slots != 1 else ''} open", inline=True)
+    if left is not None:
+        embed.add_field(name="Transfers left", value=str(left), inline=True)
+    embed.set_footer(text=f"Action by {member.name}", icon_url=member.display_avatar.url)
     return embed
 
 
@@ -354,11 +394,7 @@ async def commit(interaction: discord.Interaction, team: discord.Role):
     if fa_role and fa_role in member.roles:
         await member.remove_roles(fa_role, reason="TCA Bot /commit")
 
-    embed = build_embed(guild, team, member, [
-        f"{member.mention} `{member.name}` has committed to {team.mention}!",
-        "",
-        f"📁 **roster** {len(team.members)}/{ROSTER_MAX}",
-    ])
+    embed = move_embed(guild, "commit", team, member)
     await send_to(guild, "commitment_channel", embed)
     await log_action(guild, "commit", member, None, team)
     await interaction.followup.send("✅ Commitment completed successfully!", ephemeral=True)
@@ -390,11 +426,7 @@ async def transfer(interaction: discord.Interaction, destination_team: discord.R
         if none_role:
             await member.add_roles(none_role, reason="TCA Bot /transfer (no transfers left)")
 
-    embed = build_embed(guild, destination_team, member, [
-        f"{member.mention} `{member.name}` has transferred from {from_role.mention} to {destination_team.mention}!",
-        "",
-        f"📁 **roster** {len(destination_team.members)}/{ROSTER_MAX} | 🔵 transfers left {left}",
-    ])
+    embed = move_embed(guild, "transfer", destination_team, member, from_role=from_role, left=left)
     await send_to(guild, "commitment_channel", embed)
     await log_action(guild, "transfer", member, from_role, destination_team, transfers_left=left)
     await interaction.followup.send("✅ Transfer completed successfully!", ephemeral=True)
@@ -465,7 +497,7 @@ async def team_info(interaction: discord.Interaction, team: discord.Role):
     logo = team_logo(team)
     if logo:
         embed.set_thumbnail(url=logo)
-    embed.add_field(name="Roster", value=f"{len(team.members)}/{ROSTER_MAX}", inline=True)
+    embed.add_field(name="Roster", value=f"{len(team.members)}/{roster_max()}", inline=True)
     embed.add_field(name="Head Coach", value=mention_list(heads, 1000), inline=True)
     embed.add_field(name="Asst. Coach", value=mention_list(assts, 1000), inline=True)
     embed.add_field(name="Players", value=mention_list(players, 1000), inline=False)
@@ -497,11 +529,11 @@ async def rostercheck(interaction: discord.Interaction):
         if n < ROSTER_MIN:
             flag = "⚠️ under minimum"
             warnings += 1
-        elif n >= ROSTER_MAX:
+        elif n >= roster_max():
             flag = "🔒 full"
         else:
             flag = "✅"
-        lines.append(f"{team_label(r)} — **{n}**/{ROSTER_MAX} {flag}")
+        lines.append(f"{team_label(r)} — **{n}**/{roster_max()} {flag}")
     missing = len(TEAMS) - len(rows)
     if missing:
         lines.append(f"\n*{missing} configured team role(s) not found in this server.*")
@@ -544,6 +576,7 @@ async def coachcheck(interaction: discord.Interaction):
     head_coach_role="Head Coach role",
     asst_coach_role="Asst. Coach role",
     staff_role="Staff role (can use /appoint and /add_team)",
+    roster_cap="Max players allowed on a team",
 )
 async def setup_cmd(
     interaction: discord.Interaction,
@@ -553,9 +586,13 @@ async def setup_cmd(
     head_coach_role: discord.Role = None,
     asst_coach_role: discord.Role = None,
     staff_role: discord.Role = None,
+    roster_cap: app_commands.Range[int, 1, 999] = None,
 ):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("❌ Administrators only.", ephemeral=True)
+
+    if roster_cap is not None:
+        set_setting("roster_cap", roster_cap)
 
     given = {
         "commitment_channel": commitment_channel,
@@ -590,6 +627,7 @@ async def setup_cmd(
         f"**Head Coach role:** {show('head_coach_role', 'role')}",
         f"**Asst. Coach role:** {show('asst_coach_role', 'role')}",
         f"**Staff role:** {show('staff_role', 'role')}",
+        f"**Roster cap:** {roster_max()} players per team",
         "",
         f"**Teams configured:** {len(TEAMS)}",
         f"**Transfer roles:** {len(TRANSFER_ROLE_IDS)} (+ no-transfers role)",
@@ -600,7 +638,7 @@ async def setup_cmd(
         lines.append(f"\n⚠️ Role IDs not found in this server: {', '.join(missing_ids)}")
     if not too_high and not missing_ids:
         lines.append("\n✅ Role hierarchy and IDs look good.")
-    if any(v is not None for v in given.values()):
+    if roster_cap is not None or any(v is not None for v in given.values()):
         lines.insert(0, "✅ Settings saved.\n")
     await interaction.response.send_message(
         embed=plain_embed(guild, "Bot setup", "\n".join(lines)), ephemeral=True)
@@ -677,7 +715,7 @@ async def appoint(
         lines.append(f"Previously on {', '.join(r.mention for r in old_roles)}.")
     if replaced:
         lines.append(f"Replaces {', '.join(m.mention for m in replaced)}.")
-    lines += ["", f"📁 **roster** {len(team.members)}/{ROSTER_MAX}"]
+    lines += ["", f"📁 **roster** {len(team.members)}/{roster_max()}"]
     await send_to(guild, "commitment_channel", build_embed(guild, team, interaction.user, lines))
     await send_to(guild, "log_channel", plain_embed(
         guild, "Appointment logged",
@@ -746,7 +784,7 @@ class DisbandConfirm(discord.ui.View):
             embed.set_thumbnail(url=logo)
         embed.add_field(name="Players released", value=f"**{done}**", inline=True)
         embed.add_field(name="Disbanded by", value=interaction.user.mention, inline=True)
-        embed.add_field(name="Roster", value=f"0/{ROSTER_MAX}", inline=True)
+        embed.add_field(name="Roster", value=f"0/{roster_max()}", inline=True)
         embed.add_field(name="Head Coach", value=mention_list(heads, 1000), inline=True)
         embed.add_field(name="Asst. Coach", value=mention_list(assts, 1000), inline=True)
         perks = []
