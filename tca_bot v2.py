@@ -1,0 +1,577 @@
+"""
+TCA Bot - league management for a Discord server.
+
+Commands
+    /commit            free agent signs with a team
+    /transfer          switch teams (consumes one transfer role)
+    /player [user]     player info (team, coach rank, transfers left, history)
+    /team <team>       team info (logo, roster, head coach, asst. coach)
+    /history [user]    recent commits/transfers (whole league, or one player)
+    /rostercheck       roster size of every team, flags small/full rosters
+    /coachcheck        shows every team's Head Coach / Asst. Coach, flags gaps
+    /setup             (admin) set channels + roles, or `view` to see current config
+
+Setup:
+    pip install -U discord.py
+    export DISCORD_TOKEN=...      (Windows: set DISCORD_TOKEN=...)
+    python tca_bot.py
+    python tca_bot.py roles       -> prints every role name + ID
+
+Developer Portal: Bot tab -> enable "Server Members Intent".
+Invite with scopes `bot` + `applications.commands`, permissions Manage Roles, Send Messages, Embed Links.
+Drag the bot's role ABOVE all team roles, the Free Agent role and the transfer roles.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+import discord
+from discord import app_commands
+
+# ============================== CONFIG ==============================
+GUILD_ID = 1452421728163594263
+
+# Defaults. Everything in this block marked (setup) can be changed in Discord with /setup;
+# values saved by /setup override these.
+DEFAULT_SETTINGS = {
+    "commitment_channel": 1452426774649503805,  # (setup) commit/transfer announcements
+    "log_channel": 0,                            # (setup) staff log of every action
+    "free_agent_role": 1452799920120660138,      # (setup)
+    "head_coach_role": 0,                        # (setup)
+    "asst_coach_role": 0,                        # (setup)
+}
+REQUIRE_FREE_AGENT_TO_COMMIT = True
+
+EMBED_AUTHOR = "TCA S1 | 5s"
+ROSTER_MAX = 999
+ROSTER_MIN = 5                     # /rostercheck flags teams below this
+
+# Transfer roles. Each one the player holds = 1 transfer. /transfer consumes one
+# (in this order: extras first, then the base one) and REMOVES that role.
+# When the last one is used, the NO_TRANSFERS role is added.
+NO_TRANSFERS_ROLE_ID = 1452426684467908798
+TRANSFER_ROLE_IDS = [
+    1452426681770840166,  # extra transfer 3
+    1452426680663543829,  # extra transfer 2
+    1452426678939811953,  # extra transfer 1
+    1452824081463378044,  # 1 transfer
+]
+
+TEAMS = {
+    1452426552913432730: "https://cdn.discordapp.com/emojis/1473525867467767808.png?size=256",  # tennessee colts
+    1452426520671817760: "https://cdn.discordapp.com/emojis/1473526084757753957.png?size=256",  # glendale ghosts
+    1452426548878512253: "https://cdn.discordapp.com/emojis/1453120783319830732.png?size=256",  # scottsdale pheonixes
+    1452426503856853002: "https://cdn.discordapp.com/emojis/1453120670270619688.png?size=256",  # anchorage polar bears
+    1452426547851034801: "https://cdn.discordapp.com/emojis/1473526268728184907.png?size=256",  # santa barbara cougars
+    1452426516683030650: "https://cdn.discordapp.com/emojis/1473526545435070558.png?size=256",  # durango bandits
+    1452426535431573564: "https://cdn.discordapp.com/emojis/1473526568906133544.png?size=256",  # oklahoma hunters
+    1452426542322810880: "https://cdn.discordapp.com/emojis/1473527169153110199.png?size=256",  # rushmore rhinos
+    1452426557586014250: "https://cdn.discordapp.com/emojis/1473527194214076488.png?size=256",  # winchester widows
+    1452426530658582548: "https://cdn.discordapp.com/emojis/1473527231409160316.png?size=256",  # mobile flock
+    1581443189003526297: "https://cdn.discordapp.com/emojis/1581443615501062297.png?size=256",  # florida jaguars
+    1452426528985186356: "https://cdn.discordapp.com/emojis/1544456161506496552.png?size=256",  # tampa bay sunshines
+}
+# ====================================================================
+
+DATA_FILE = Path(__file__).with_name("tca_data.json")
+HISTORY_LIMIT = 1000  # max entries kept on disk
+
+
+# ---------- storage ----------
+def _load():
+    try:
+        data = json.loads(DATA_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
+    data.setdefault("settings", {})
+    data.setdefault("history", [])
+    return data
+
+
+def _save(data):
+    DATA_FILE.write_text(json.dumps(data, indent=2))
+
+
+def get_setting(key):
+    return _load()["settings"].get(key, DEFAULT_SETTINGS[key])
+
+
+def set_setting(key, value):
+    data = _load()
+    data["settings"][key] = value
+    _save(data)
+
+
+def add_history(kind, user, from_id, to_id):
+    data = _load()
+    data["history"].append({
+        "ts": int(discord.utils.utcnow().timestamp()),
+        "type": kind,
+        "user_id": user.id,
+        "user_name": user.name,
+        "from": from_id,
+        "to": to_id,
+    })
+    data["history"] = data["history"][-HISTORY_LIMIT:]
+    _save(data)
+
+
+def get_history(user_id=None, limit=10):
+    items = _load()["history"]
+    if user_id is not None:
+        items = [h for h in items if h["user_id"] == user_id]
+    return list(reversed(items))[:limit]
+
+
+# ---------- rules (pure logic) ----------
+def current_team_ids(member_role_ids):
+    return [rid for rid in TEAMS if rid in member_role_ids]
+
+
+def transfer_roles_held(member_role_ids):
+    """Transfer roles the member holds, in the order they will be consumed."""
+    return [rid for rid in TRANSFER_ROLE_IDS if rid in member_role_ids]
+
+
+def check_commit(member_role_ids, target_id, roster_count):
+    if target_id not in TEAMS:
+        return "That role is not a team. Pick a team from the list."
+    current = current_team_ids(member_role_ids)
+    if current:
+        if target_id in current:
+            return "You are already on that team."
+        return "You are already on a team. Use `/transfer` to switch teams."
+    fa = get_setting("free_agent_role")
+    if REQUIRE_FREE_AGENT_TO_COMMIT and fa and fa not in member_role_ids:
+        return "Only free agents can use `/commit`."
+    if roster_count >= ROSTER_MAX:
+        return "That team's roster is full."
+    return None
+
+
+def check_transfer(member_role_ids, target_id, roster_count):
+    """Returns (error, from_role_id, transfer_role_to_consume)."""
+    if target_id not in TEAMS:
+        return "That role is not a team. Pick a team from the list.", None, None
+    current = current_team_ids(member_role_ids)
+    if not current:
+        return "You are not on a team. Use `/commit` to sign with one.", None, None
+    if target_id in current:
+        return "You are already on that team.", None, None
+    held = transfer_roles_held(member_role_ids)
+    if not held:
+        return "You have no transfers left.", None, None
+    if roster_count >= ROSTER_MAX:
+        return "That team's roster is full.", None, None
+    return None, current[0], held[0]
+
+
+def coach_rank(member_role_ids):
+    if get_setting("head_coach_role") in member_role_ids:
+        return "Head Coach"
+    if get_setting("asst_coach_role") in member_role_ids:
+        return "Asst. Coach"
+    return None
+
+
+def team_staff(role):
+    """(head_coaches, asst_coaches) among members of a team role."""
+    hc, ac = get_setting("head_coach_role"), get_setting("asst_coach_role")
+    heads = [m for m in role.members if hc and any(r.id == hc for r in m.roles)]
+    assts = [m for m in role.members if ac and any(r.id == ac for r in m.roles)]
+    return heads, assts
+
+
+# ---------- embeds / helpers ----------
+def team_logo(role):
+    return TEAMS.get(role.id) or (role.icon.url if role.icon else None)
+
+
+def build_embed(guild, role, user, lines):
+    embed = discord.Embed(
+        title=role.name,
+        description="\n".join(f"> {l}" if l else ">" for l in lines),
+        colour=role.colour if role.colour.value else discord.Colour(0x2B2D31),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=EMBED_AUTHOR, icon_url=guild.icon.url if guild.icon else None)
+    embed.set_footer(text=f"Action by {user.name}", icon_url=user.display_avatar.url)
+    logo = team_logo(role)
+    if logo:
+        embed.set_thumbnail(url=logo)
+    return embed
+
+
+def plain_embed(guild, title, description, colour=0x2B2D31):
+    embed = discord.Embed(title=title, description=description[:4096],
+                          colour=discord.Colour(colour), timestamp=discord.utils.utcnow())
+    embed.set_author(name=EMBED_AUTHOR, icon_url=guild.icon.url if guild.icon else None)
+    return embed
+
+
+async def send_to(guild, setting_key, embed):
+    cid = get_setting(setting_key)
+    channel = guild.get_channel(cid) if cid else None
+    if channel is not None:
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException as e:
+            print(f"Could not post to {setting_key}: {e!r}")
+
+
+async def log_action(guild, kind, user, from_role, to_role, transfers_left=None):
+    """Staff log embed + history entry."""
+    add_history(kind, user, from_role.id if from_role else None, to_role.id)
+    desc = f"**Player:** {user.mention} (`{user.name}` / `{user.id}`)\n"
+    if from_role:
+        desc += f"**From:** {from_role.mention}\n"
+    desc += f"**To:** {to_role.mention}"
+    if transfers_left is not None:
+        desc += f"\n**Transfers left:** {transfers_left}"
+    await send_to(guild, "log_channel", plain_embed(guild, f"{kind.title()} logged", desc, 0x5865F2))
+
+
+def mention_list(members, limit=3900):
+    out, size = [], 0
+    for m in members:
+        piece = m.mention
+        if size + len(piece) + 1 > limit:
+            out.append("…")
+            break
+        out.append(piece)
+        size += len(piece) + 1
+    return " ".join(out) if out else "—"
+
+
+def team_roles(guild):
+    return [r for r in (guild.get_role(rid) for rid in TEAMS) if r]
+
+
+def fmt_entry(h):
+    to = f"<@&{h['to']}>"
+    frm = f"<@&{h['from']}>" if h["from"] else None
+    action = f"{frm} → {to}" if frm else f"signed with {to}"
+    return f"<t:{h['ts']}:d> • <@{h['user_id']}> {action}"
+
+
+# ---------- bot ----------
+intents = discord.Intents.default()
+intents.members = True
+
+
+class TCABot(discord.Client):
+    def __init__(self):
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
+
+    async def setup_hook(self):
+        guild = discord.Object(id=GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        await self.tree.sync(guild=guild)
+
+
+bot = TCABot()
+
+
+# ---------- /commit ----------
+@bot.tree.command(name="commit", description="Commit to a team as a free agent")
+@app_commands.guild_only()
+@app_commands.describe(team="The team you want to commit to")
+async def commit(interaction: discord.Interaction, team: discord.Role):
+    await interaction.response.defer(ephemeral=True)
+    member, guild = interaction.user, interaction.guild
+    member_ids = {r.id for r in member.roles}
+
+    error = check_commit(member_ids, team.id, len(team.members))
+    if error:
+        return await interaction.followup.send(f"❌ {error}", ephemeral=True)
+
+    await member.add_roles(team, reason="TCA Bot /commit")
+    fa_id = get_setting("free_agent_role")
+    fa_role = guild.get_role(fa_id) if fa_id else None
+    if fa_role and fa_role in member.roles:
+        await member.remove_roles(fa_role, reason="TCA Bot /commit")
+
+    embed = build_embed(guild, team, member, [
+        f"{member.mention} `{member.name}` has committed to {team.mention}!",
+        "",
+        f"📁 **roster** {len(team.members)}/{ROSTER_MAX}",
+    ])
+    await send_to(guild, "commitment_channel", embed)
+    await log_action(guild, "commit", member, None, team)
+    await interaction.followup.send("✅ Commitment completed successfully!", ephemeral=True)
+
+
+# ---------- /transfer ----------
+@bot.tree.command(name="transfer", description="Transfer from your current team to a new team")
+@app_commands.guild_only()
+@app_commands.describe(destination_team="Select the team you want to transfer to")
+async def transfer(interaction: discord.Interaction, destination_team: discord.Role):
+    await interaction.response.defer(ephemeral=True)
+    member, guild = interaction.user, interaction.guild
+    member_ids = {r.id for r in member.roles}
+
+    error, from_id, spend_id = check_transfer(member_ids, destination_team.id, len(destination_team.members))
+    if error:
+        return await interaction.followup.send(f"❌ {error}", ephemeral=True)
+
+    from_role = guild.get_role(from_id)
+    spend_role = guild.get_role(spend_id)
+    left = len(transfer_roles_held(member_ids)) - 1
+
+    await member.remove_roles(from_role, reason="TCA Bot /transfer")
+    await member.add_roles(destination_team, reason="TCA Bot /transfer")
+    if spend_role:
+        await member.remove_roles(spend_role, reason="TCA Bot /transfer (transfer used)")
+    if left == 0:
+        none_role = guild.get_role(NO_TRANSFERS_ROLE_ID)
+        if none_role:
+            await member.add_roles(none_role, reason="TCA Bot /transfer (no transfers left)")
+
+    embed = build_embed(guild, destination_team, member, [
+        f"{member.mention} `{member.name}` has transferred from {from_role.mention} to {destination_team.mention}!",
+        "",
+        f"📁 **roster** {len(destination_team.members)}/{ROSTER_MAX} | 🔵 transfers left {left}",
+    ])
+    await send_to(guild, "commitment_channel", embed)
+    await log_action(guild, "transfer", member, from_role, destination_team, transfers_left=left)
+    await interaction.followup.send("✅ Transfer completed successfully!", ephemeral=True)
+
+
+# ---------- /player ----------
+@bot.tree.command(name="player", description="Show info about a player")
+@app_commands.guild_only()
+@app_commands.describe(user="Player to look up (defaults to you)")
+async def player(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer()
+    member = user or interaction.user
+    guild = interaction.guild
+    ids = {r.id for r in member.roles}
+    teams = current_team_ids(ids)
+    team_role = guild.get_role(teams[0]) if teams else None
+    fa_id = get_setting("free_agent_role")
+
+    if team_role:
+        status = team_role.mention
+    elif fa_id and fa_id in ids:
+        status = "Free Agent"
+    else:
+        status = "No team"
+
+    hist = get_history(member.id, limit=5)
+    embed = discord.Embed(
+        title=member.display_name,
+        colour=team_role.colour if team_role and team_role.colour.value else discord.Colour(0x2B2D31),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=EMBED_AUTHOR, icon_url=guild.icon.url if guild.icon else None)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Team", value=status, inline=True)
+    embed.add_field(name="Staff role", value=coach_rank(ids) or "Player", inline=True)
+    embed.add_field(name="Transfers left", value=str(len(transfer_roles_held(ids))), inline=True)
+    embed.add_field(name="Joined server", value=discord.utils.format_dt(member.joined_at, "D") if member.joined_at else "—", inline=True)
+    embed.add_field(
+        name="Recent moves",
+        value="\n".join(fmt_entry(h) for h in hist) if hist else "No recorded moves.",
+        inline=False,
+    )
+    if team_role and team_logo(team_role):
+        embed.set_footer(text=team_role.name, icon_url=team_logo(team_role))
+    await interaction.followup.send(embed=embed)
+
+
+# ---------- /team ----------
+@bot.tree.command(name="team", description="Show info about a team")
+@app_commands.guild_only()
+@app_commands.describe(team="The team to look up")
+async def team_info(interaction: discord.Interaction, team: discord.Role):
+    await interaction.response.defer()
+    guild = interaction.guild
+    if team.id not in TEAMS:
+        return await interaction.followup.send("❌ That role is not a team.", ephemeral=True)
+
+    heads, assts = team_staff(team)
+    staff_ids = {m.id for m in heads + assts}
+    players = [m for m in team.members if m.id not in staff_ids]
+
+    embed = discord.Embed(
+        title=team.name,
+        colour=team.colour if team.colour.value else discord.Colour(0x2B2D31),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=EMBED_AUTHOR, icon_url=guild.icon.url if guild.icon else None)
+    logo = team_logo(team)
+    if logo:
+        embed.set_thumbnail(url=logo)
+    embed.add_field(name="Roster", value=f"{len(team.members)}/{ROSTER_MAX}", inline=True)
+    embed.add_field(name="Head Coach", value=mention_list(heads, 1000), inline=True)
+    embed.add_field(name="Asst. Coach", value=mention_list(assts, 1000), inline=True)
+    embed.add_field(name="Players", value=mention_list(players, 1000), inline=False)
+    await interaction.followup.send(embed=embed)
+
+
+# ---------- /history ----------
+@bot.tree.command(name="history", description="Recent commits and transfers")
+@app_commands.guild_only()
+@app_commands.describe(user="Only show this player's moves (optional)")
+async def history(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer()
+    items = get_history(user.id if user else None, limit=15)
+    title = f"Move history{' – ' + user.display_name if user else ''}"
+    body = "\n".join(fmt_entry(h) for h in items) if items else "Nothing recorded yet."
+    await interaction.followup.send(embed=plain_embed(interaction.guild, title, body))
+
+
+# ---------- /rostercheck ----------
+@bot.tree.command(name="rostercheck", description="Roster size of every team")
+@app_commands.guild_only()
+async def rostercheck(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    rows = sorted(team_roles(guild), key=lambda r: len(r.members), reverse=True)
+    lines, warnings = [], 0
+    for r in rows:
+        n = len(r.members)
+        if n < ROSTER_MIN:
+            flag = "⚠️ under minimum"
+            warnings += 1
+        elif n >= ROSTER_MAX:
+            flag = "🔒 full"
+        else:
+            flag = "✅"
+        lines.append(f"{r.mention} — **{n}**/{ROSTER_MAX} {flag}")
+    missing = len(TEAMS) - len(rows)
+    if missing:
+        lines.append(f"\n*{missing} configured team role(s) not found in this server.*")
+    lines.append(f"\nMinimum roster: **{ROSTER_MIN}** • Teams under minimum: **{warnings}**")
+    await interaction.followup.send(embed=plain_embed(guild, "Roster check", "\n".join(lines)))
+
+
+# ---------- /coachcheck ----------
+@bot.tree.command(name="coachcheck", description="Head Coach / Asst. Coach of every team")
+@app_commands.guild_only()
+async def coachcheck(interaction: discord.Interaction):
+    await interaction.response.defer()
+    guild = interaction.guild
+    if not (get_setting("head_coach_role") and get_setting("asst_coach_role")):
+        return await interaction.followup.send(
+            "❌ Coach roles aren't set. An admin needs to run `/setup head_coach_role:… asst_coach_role:…` first.",
+            ephemeral=True)
+
+    lines, problems = [], 0
+    for r in team_roles(guild):
+        heads, assts = team_staff(r)
+        hc = mention_list(heads, 300) if heads else "❌ none"
+        ac = mention_list(assts, 300) if assts else "❌ none"
+        if not heads or not assts or len(heads) > 1 or len(assts) > 1:
+            problems += 1
+        extra = " ⚠️ multiple" if len(heads) > 1 or len(assts) > 1 else ""
+        lines.append(f"{r.mention}\n> HC: {hc} | AC: {ac}{extra}")
+    lines.append(f"\nTeams needing attention: **{problems}**")
+    await interaction.followup.send(embed=plain_embed(guild, "Coach check", "\n".join(lines)))
+
+
+# ---------- /setup ----------
+@bot.tree.command(name="setup", description="(Admin) Configure the bot, or view the current config")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    commitment_channel="Where commit/transfer announcements go",
+    log_channel="Staff log channel",
+    free_agent_role="Free Agent role",
+    head_coach_role="Head Coach role",
+    asst_coach_role="Asst. Coach role",
+)
+async def setup_cmd(
+    interaction: discord.Interaction,
+    commitment_channel: discord.TextChannel = None,
+    log_channel: discord.TextChannel = None,
+    free_agent_role: discord.Role = None,
+    head_coach_role: discord.Role = None,
+    asst_coach_role: discord.Role = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("❌ Administrators only.", ephemeral=True)
+
+    given = {
+        "commitment_channel": commitment_channel,
+        "log_channel": log_channel,
+        "free_agent_role": free_agent_role,
+        "head_coach_role": head_coach_role,
+        "asst_coach_role": asst_coach_role,
+    }
+    for key, obj in given.items():
+        if obj is not None:
+            set_setting(key, obj.id)
+
+    guild = interaction.guild
+
+    def show(key, kind):
+        v = get_setting(key)
+        if not v:
+            return "*not set*"
+        return f"<#{v}>" if kind == "ch" else f"<@&{v}>"
+
+    # sanity checks on role hierarchy
+    me = guild.me
+    managed = [guild.get_role(r) for r in list(TEAMS) + TRANSFER_ROLE_IDS + [NO_TRANSFERS_ROLE_ID, get_setting("free_agent_role")] if r]
+    too_high = [r.name for r in managed if r and r >= me.top_role]
+    missing_ids = [str(r) for r in list(TEAMS) + TRANSFER_ROLE_IDS + [NO_TRANSFERS_ROLE_ID] if not guild.get_role(r)]
+
+    lines = [
+        f"**Commitment channel:** {show('commitment_channel', 'ch')}",
+        f"**Log channel:** {show('log_channel', 'ch')}",
+        f"**Free Agent role:** {show('free_agent_role', 'role')}",
+        f"**Head Coach role:** {show('head_coach_role', 'role')}",
+        f"**Asst. Coach role:** {show('asst_coach_role', 'role')}",
+        "",
+        f"**Teams configured:** {len(TEAMS)}",
+        f"**Transfer roles:** {len(TRANSFER_ROLE_IDS)} (+ no-transfers role)",
+    ]
+    if too_high:
+        lines.append(f"\n⚠️ My role is not above: {', '.join(too_high)}. Drag my role higher.")
+    if missing_ids:
+        lines.append(f"\n⚠️ Role IDs not found in this server: {', '.join(missing_ids)}")
+    if not too_high and not missing_ids:
+        lines.append("\n✅ Role hierarchy and IDs look good.")
+    if any(v is not None for v in given.values()):
+        lines.insert(0, "✅ Settings saved.\n")
+    await interaction.response.send_message(
+        embed=plain_embed(guild, "Bot setup", "\n".join(lines)), ephemeral=True)
+
+
+# ---------- errors / lifecycle ----------
+@bot.tree.error
+async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    print(f"Command error: {error!r}")
+    msg = "❌ Something went wrong. Make sure my role is above the team roles and I have Manage Roles."
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} ({bot.user.id})")
+
+
+if __name__ == "__main__":
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        sys.exit("Set the DISCORD_TOKEN environment variable first.")
+
+    if len(sys.argv) > 1 and sys.argv[1] == "roles":
+        helper = discord.Client(intents=discord.Intents.default())
+
+        @helper.event
+        async def on_ready():
+            guild = helper.get_guild(GUILD_ID)
+            for r in sorted(guild.roles, key=lambda r: -r.position):
+                print(f"{r.id}  {r.name}")
+            await helper.close()
+
+        helper.run(token)
+    else:
+        bot.run(token)
